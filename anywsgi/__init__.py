@@ -22,6 +22,7 @@ except ImportError:
 import logging
 import os
 import platform
+import ssl
 import sys
 import wsgiref
 from wsgiref.simple_server import make_server
@@ -145,6 +146,48 @@ def my_start_server(callable_app, listen_address=DEFAULT_LISTEN_ADDRESS, listen_
     log.info('open : http://%s:%d', local_ip, listen_port)
     log.info('open : http://%s:%d', platform.node(), listen_port)
 
+    # TLS is opt-in: no cert env var set means plain http, matching the
+    # contract documented in the README HTTPS section. Env vars mirror
+    # dumb_https_server.py - CERT_FILE and optional KEY_FILE (when KEY_FILE
+    # is unset the private key is assumed bundled in CERT_FILE). Unlike
+    # dumb_https_server.py there is NO default cert path.
+    cert_file = os.environ.get('CERT_FILE')
+    key_file = os.environ.get('KEY_FILE')  # Optional if key is bundled in cert_file
+    if cert_file:
+        # Work out which server will ACTUALLY run - same order as the
+        # selection chain below - because the guard must judge that
+        # server, not merely whether some TLS-capable one is installed.
+        # (Real bug: waitress + cheroot both installed -> waitress runs,
+        # but a naive "cheroot exists" check passed the guard and
+        # waitress silently served plain http.)
+        if waitress:
+            selected = 'waitress'
+        elif werkzeug:
+            selected = 'werkzeug'
+        elif cheroot:
+            selected = 'cheroot'
+        elif cherrypy:
+            selected = 'cherrypy'
+        elif bjoern:
+            selected = 'bjoern'
+        elif meinheld:
+            selected = 'meinheld'
+        else:
+            selected = 'wsgiref'
+        # Only cheroot and the wsgiref fallback honour CERT_FILE/KEY_FILE.
+        # Anything else ignores TLS entirely and would serve PLAIN http
+        # while the operator believes they have https. That is worse than
+        # crashing: hard fail instead of a false sense of security.
+        if selected not in ('cheroot', 'wsgiref'):
+            raise SystemExit(
+                'CERT_FILE is set but the selected WSGI server (%s) does '
+                'not support TLS. Install cheroot (pip install cheroot) '
+                'AND remove/uninstall the server shadowing it (waitress, '
+                'werkzeug, cherrypy, bjoern, meinheld), or unset '
+                'CERT_FILE. Refusing to start a plain http server when '
+                'https was requested.' % selected
+            )
+
     # Try servers in the order I personally prefer ;-)
     if waitress:
         #log.info('Using: waitress%s', waitress.__version__)  # fails for waitress      3.0.0
@@ -157,18 +200,23 @@ def my_start_server(callable_app, listen_address=DEFAULT_LISTEN_ADDRESS, listen_
         #werkzeug.serving.run_simple(listen_address, listen_port, callable_app, use_debugger=True, use_reloader=True)
         werkzeug.serving.run_simple(listen_address, listen_port, callable_app, use_debugger=False, use_reloader=False)
     elif cheroot:
+        # HTTPS testing done with cheroot 11.1.2. NOTE cheroot's API has a
+        # history of drift - if this branch stops working, check the pinned
+        # version above against the one installed before blaming this code.
+        # py2 cheroot support not considered here, py3 focus (revisit later).
         log.info('Using: cheroot %s', cheroot.__version__)
         server = cheroot.wsgi.Server((listen_address, listen_port), callable_app)  # '' untested for address
-        do_ssl = False  # TODO / FIXME
-        #do_ssl = True  # DEBUG! TODO / FIXME
-        if do_ssl:
-            log.info('doing SSL')
+        # cert_file/key_file read once at the top of my_start_server(); if
+        # CERT_FILE is missing/unreadable cheroot's SSL adapter will raise.
+        if cert_file:
+            log.info('doing SSL, cert_file=%r key_file=%r', cert_file, key_file)
             # mkcert hostname  # see https://github.com/filosottile/mkcert
 
             # Configure the SSL Adapter with your certificate and private key paths
+            # tested signature: BuiltinSSLAdapter(certificate, private_key, certificate_chain=None, ...)
             server.ssl_adapter = cheroot_BuiltinSSLAdapter(
-                certificate='localhost.pem',  # TODO / FIXME, e.g. "mkcert-v1.4.4-windows-amd64.exe localhost"
-                private_key='localhost-key.pem',  # TODO / FIXME
+                certificate=cert_file,
+                private_key=key_file,  # None is accepted, key assumed bundled
                 #certificate_chain='/path/to/chain.pem'  # Optional
             )
         server.start()
@@ -226,14 +274,42 @@ def my_start_server(callable_app, listen_address=DEFAULT_LISTEN_ADDRESS, listen_
         class ThreadingWSGIServer(socketserver.ThreadingMixIn, wsgiref_simple_server.WSGIServer):
             daemon_threads = True  # SSE handlers may outlive Ctrl-C; do not block exit
 
+        # cert_file/key_file read once at the top of my_start_server().
+
         class ThreadedWSGIHandler(wsgiref_simple_server.WSGIRequestHandler):
             # keep stderr quieter; wsgiref logs each request line
             def log_message(self, format, *args):
                 log.debug('%s %s', self.address_string(), format % args)
 
+            # A TLS-wrapped socket does not change what wsgiref puts in the
+            # WSGI environ, so apps would keep seeing wsgi.url_scheme='http'.
+            # Force the correct scheme whenever TLS is on. Applies on py2
+            # and py3 alike (same override as dumb_https_server's approach).
+            def get_environ(self):
+                env = wsgiref_simple_server.WSGIRequestHandler.get_environ(self)
+                if cert_file:
+                    env['wsgi.url_scheme'] = 'https'
+                    env['HTTPS'] = 'on'
+                return env
+
         httpd = wsgiref_simple_server.make_server(listen_address, listen_port, callable_app,
                                                   server_class=ThreadingWSGIServer,
                                                   handler_class=ThreadedWSGIHandler)
+        if cert_file:
+            # Wrap the listening socket after make_server() bound it, same
+            # order of operations as dumb_https_server.py. Modern path first:
+            # ssl.SSLContext(PROTOCOL_TLS_SERVER) on py3.7+; legacy
+            # ssl.wrap_socket() for older pythons (removed in py3.12+).
+            if hasattr(ssl, 'PROTOCOL_TLS_SERVER'):
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                context.load_cert_chain(certfile=cert_file, keyfile=key_file)
+                httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
+            else:
+                wrap_kwargs = {'certfile': cert_file, 'server_side': True}
+                if key_file:
+                    wrap_kwargs['keyfile'] = key_file
+                httpd.socket = ssl.wrap_socket(httpd.socket, **wrap_kwargs)
+            log.info('doing SSL, cert_file=%r key_file=%r', cert_file, key_file)
         httpd.serve_forever()
 
 
