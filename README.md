@@ -18,6 +18,7 @@ quick and dirty use any available WSGI server for running from command line
 Picking up the latest version
 
     pip uninstall anywsgi; python -m pip install --upgrade git+https://github.com/clach04/anywsgi-py.git
+    pip install waitress  # optional, recommended
 
 ### From a source code checkout
 
@@ -25,6 +26,7 @@ Picking up the latest version
     # python -m pip install -r requirements.txt
     # TODO requirements_optional.txt
     python -m pip install -e .
+    pip install waitress  # optional, recommended
 
 
 ### Hello World Demo
@@ -53,7 +55,7 @@ anywsgi.my_start_server(application, listen_address=listen_address, listen_port=
 <summary>
 Hello World Fallback Demo
 </summary>
- 
+
 ```python
 import os
 import sys
