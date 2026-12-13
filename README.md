@@ -161,6 +161,39 @@ If `CERT_FILE` is set but the server anywsgi would pick cannot do TLS
 exits with an error before binding any port. It never silently serves plain
 http when https was requested.
 
+### Choosing the server explicitly
+
+By default anywsgi picks the best *available* server from its built-in
+preference order (waitress, werkzeug, cheroot, cherrypy, bjoern, meinheld,
+wsgiref). Two ways to override that:
+
+  * environment variable `ANYWSGI_PREFER` - a comma-separated ordered list:
+    `ANYWSGI_PREFER=cheroot python3 -m anywsgi`
+  * keyword argument `prefer=` on `my_start_server()` - a comma-separated
+    string or a list of names:
+    `anywsgi.my_start_server(app, prefer='cheroot')`
+
+The list IS the preference order: the first named server that is installed
+runs, and selection never falls back to a server the list does not name.
+A single name is a strict pin. If none of the named servers is importable,
+anywsgi exits with an error. Names are matched exactly (lowercase); blank
+values are treated as unset. The keyword argument wins over the env var.
+
+Examples:
+
+    ANYWSGI_PREFER=cheroot, wsgiref python3 -m anywsgi
+    ANYWSGI_PREFER=wsgiref py -3 -m anywsgi
+
+    anywsgi.my_start_server(application, listen_address=listen_address,
+                            listen_port=server_port, prefer=['cheroot'])
+
+The TLS `CERT_FILE` guard above applies to whichever server the prefer list
+actually selects - pinning to a non-TLS server while `CERT_FILE` is set still
+exits with an error.
+
+When HTTPS is the goal, a common pin is `cheroot` (or `wsgiref`) - see the
+HTTPS section above.
+
 
 ### Tested-with notes
 

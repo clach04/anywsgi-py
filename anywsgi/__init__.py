@@ -74,6 +74,25 @@ log.setLevel(level=logging.INFO)
 log.setLevel(level=logging.DEBUG)
 
 
+# Canonical server names, in the built-in preference order. First importable
+# one wins. Keep in sync with the selection chain in select_server() below.
+KNOWN_SERVERS = ('waitress', 'werkzeug', 'cheroot', 'cherrypy', 'bjoern',
+                 'meinheld', 'wsgiref')
+
+# Which servers are actually importable, keyed by canonical name. Values
+# are the module objects imported at the top of this file (None when that
+# import failed). 'wsgiref' is stdlib and always importable. Keep the keys
+# in sync with KNOWN_SERVERS.
+SERVER_IMPORTS = {
+    'waitress': waitress,
+    'werkzeug': werkzeug,
+    'cheroot': cheroot,
+    'cherrypy': cherrypy,
+    'bjoern': bjoern,
+    'meinheld': meinheld,
+    'wsgiref': wsgiref,
+}
+
 DEFAULT_SERVER_PORT = 8080
 DEFAULT_LISTEN_ADDRESS = '127.0.0.1'
 
@@ -135,7 +154,70 @@ def simple_app(environ, start_response):
     return ret
 
 
-def my_start_server(callable_app, listen_address=DEFAULT_LISTEN_ADDRESS, listen_port=DEFAULT_SERVER_PORT):
+def parse_prefer(value, source):
+    """Parse and validate a prefer list (ordered, comma-separated).
+
+    value: string form ('cheroot, wsgiref') or list/tuple of strings.
+    source: label for error messages ('env ANYWSGI_PREFER' or 'prefer=').
+
+    Rules (fail loud everywhere):
+      * exact lowercase server names, surrounding whitespace trimmed,
+        one rule for both the env and keyword paths
+      * blank / whitespace-only / comma-only value = treated as unset
+      * unknown name = hard fail listing the known names
+    TODO consider warn-and-skip for unknown names instead of hard fail.
+    """
+    if isinstance(value, str):
+        entries = value.split(',')
+    elif isinstance(value, (list, tuple)):
+        entries = value
+        source = '%s %r' % (source, list(value))  # display the raw list
+    else:
+        raise SystemExit(
+            'anywsgi: %s must be a comma-separated string or a list of '
+            'server names, not %s' % (source, type(value).__name__))
+    prefer = []
+    for entry in entries:
+        name = entry.strip() if isinstance(entry, str) else entry
+        if name == '':
+            continue  # tolerate empty entries, e.g. 'cheroot,,wsgiref'
+        if name not in KNOWN_SERVERS:
+            raise SystemExit(
+                'anywsgi: unknown server name %r in %s. Known servers: '
+                '%s' % (name, source, ', '.join(KNOWN_SERVERS)))
+        if name not in prefer:
+            prefer.append(name)  # duplicates tolerated, first occurrence wins
+    return prefer
+
+
+def select_server(prefer=None):
+    """Resolve which WSGI server will actually run.
+
+    prefer: optional ordered list of acceptable servers (see parse_prefer).
+      The list IS the order - selection never leaves it. A single name is
+      a strict pin. Empty/None = the built-in preference order.
+
+    Returns the chosen server name. Exits with an error when none of the
+    preferred servers is importable.
+    """
+    if prefer:
+        # Restrict to the caller's list and walk it in their order; never
+        # fall back to a server the list does not name.
+        for name in prefer:
+            if SERVER_IMPORTS.get(name):
+                return name
+        raise SystemExit(
+            'anywsgi: none of the requested servers are installed: %s. '
+            'Install one, e.g. pip install %s' % (', '.join(prefer), prefer[0]))
+    # Built-in preference order (unchanged behaviour when no override).
+    for name in KNOWN_SERVERS:
+        if SERVER_IMPORTS.get(name):
+            return name
+    return 'wsgiref'  # stdlib; unreachable in practice
+
+
+def my_start_server(callable_app, listen_address=DEFAULT_LISTEN_ADDRESS, listen_port=DEFAULT_SERVER_PORT,
+                    prefer=None):
     if listen_address == '':
         listen_address = '0.0.0.0'
     if listen_address == '0.0.0.0':
@@ -153,27 +235,28 @@ def my_start_server(callable_app, listen_address=DEFAULT_LISTEN_ADDRESS, listen_
     # dumb_https_server.py there is NO default cert path.
     cert_file = os.environ.get('CERT_FILE')
     key_file = os.environ.get('KEY_FILE')  # Optional if key is bundled in cert_file
+
+    # Explicit server selection: prefer= keyword wins over the env var.
+    # Env is read at call time so tests (and wrappers) can set it freely.
+    if prefer is not None:
+        env_prefer = None
+        prefer_source = 'prefer= keyword'
+    else:
+        env_prefer = os.environ.get('ANYWSGI_PREFER')
+        prefer = parse_prefer(env_prefer, 'env ANYWSGI_PREFER')
+        prefer_source = "env ANYWSGI_PREFER='%s'" % env_prefer
+    prefer = parse_prefer(prefer, prefer_source)
+    server = select_server(prefer)
+    if prefer:
+        log.info("Using prefer list %s from %s", ','.join(prefer), prefer_source)
+
     if cert_file:
-        # Work out which server will ACTUALLY run - same order as the
-        # selection chain below - because the guard must judge that
-        # server, not merely whether some TLS-capable one is installed.
-        # (Real bug: waitress + cheroot both installed -> waitress runs,
-        # but a naive "cheroot exists" check passed the guard and
-        # waitress silently served plain http.)
-        if waitress:
-            selected = 'waitress'
-        elif werkzeug:
-            selected = 'werkzeug'
-        elif cheroot:
-            selected = 'cheroot'
-        elif cherrypy:
-            selected = 'cherrypy'
-        elif bjoern:
-            selected = 'bjoern'
-        elif meinheld:
-            selected = 'meinheld'
-        else:
-            selected = 'wsgiref'
+        # The guard must judge the server that ACTUALLY runs - the one
+        # select_server() just resolved (built-in order, or the first
+        # preferred one installed). (Real bug: waitress + cheroot both
+        # installed -> waitress runs, but a naive "cheroot exists" check
+        # passed the guard and waitress silently served plain http.)
+        selected = server
         # Only cheroot and the wsgiref fallback honour CERT_FILE/KEY_FILE.
         # Anything else ignores TLS entirely and would serve PLAIN http
         # while the operator believes they have https. That is worse than
@@ -188,18 +271,21 @@ def my_start_server(callable_app, listen_address=DEFAULT_LISTEN_ADDRESS, listen_
                 'https was requested.' % selected
             )
 
-    # Try servers in the order I personally prefer ;-)
-    if waitress:
+    # Try servers in preference order: the resolved server first (explicit
+    # prefer list or built-in order), then the remaining known servers as
+    # a defensive fallback (select_server() already guarantees the first
+    # branch matches when an explicit list is in play).
+    if server == 'waitress':
         #log.info('Using: waitress%s', waitress.__version__)  # fails for waitress      3.0.0
         log.info('Using: waitress')
         waitress.serve(callable_app, host=listen_address, port=listen_port)
-    elif werkzeug:
+    elif server == 'werkzeug':
         import importlib.metadata
         #log.info('Using: werkzeug %s', werkzeug.__version__)
         log.info('Using: werkzeug %s', importlib.metadata.version("werkzeug"))
         #werkzeug.serving.run_simple(listen_address, listen_port, callable_app, use_debugger=True, use_reloader=True)
         werkzeug.serving.run_simple(listen_address, listen_port, callable_app, use_debugger=False, use_reloader=False)
-    elif cheroot:
+    elif server == 'cheroot':
         # HTTPS testing done with cheroot 11.1.2. NOTE cheroot's API has a
         # history of drift - if this branch stops working, check the pinned
         # version above against the one installed before blaming this code.
@@ -220,7 +306,7 @@ def my_start_server(callable_app, listen_address=DEFAULT_LISTEN_ADDRESS, listen_
                 #certificate_chain='/path/to/chain.pem'  # Optional
             )
         server.start()
-    elif cherrypy:
+    elif server == 'cherrypy':
         log.info('Using: cherrypy %s', cherrypy.__version__)
         # tested with cherrypy-18.8.0 and cheroot-9.0.0
         # Mount the application
@@ -249,18 +335,17 @@ def my_start_server(callable_app, listen_address=DEFAULT_LISTEN_ADDRESS, listen_
         # Start the server engine (Option 1 *and* 2)
         cherrypy.engine.start()
         cherrypy.engine.block()
-    elif bjoern:
+    elif server == 'bjoern':
         log.info('Using: bjoern %r', bjoern._bjoern.version)
         if listen_address == '0.0.0.0':
             listen_address = ''
         bjoern.run(callable_app, listen_address, listen_port)  # TODO REVIEW should this be; callable_app()
-    elif meinheld:
+    elif server == 'meinheld':
         # Untested, Segmentation fault when serving a file :-(
         meinheld.server.listen(('0.0.0.0', listen_port))  # does not accept ''
         meinheld.server.run(simple_app)
     else:
-        log.info('Using: wsgiref.simple_server %s (threaded)', wsgiref.simple_server.__version__)
-        # TODO should listen_address = '' when listen_address was set to 0.0.0.0?
+        log.info('Using: wsgiref.simple_server %s (threaded)', wsgiref.simple_server.__version__)        # TODO should listen_address = '' when listen_address was set to 0.0.0.0?
 
         # Single-threaded wsgiref blocks all requests while one handler runs,
         # which breaks SSE clients (the long-lived event stream starves
